@@ -1,0 +1,197 @@
+import multiprocessing
+import torch
+from torch.utils.data import DataLoader, Dataset, TensorDataset
+import pandas as pd
+import numpy as np
+import os
+from tqdm.auto import tqdm
+import argparse
+from Layers import FeatureReconstructor, Predictor,FeatureMask, FeatureExtractor, FactorDecoder, FactorEncoder, FatorPrior, AlphaLayer, BetaLayer
+from dataset import StockDataset,DynamicBatchSampler
+from train_model import train, validate
+from utils import back_test_new, back_test_original, set_seed, DataArgument,generate_prediction_scores
+import wandb
+import yfinance as yf
+
+
+###############################################################
+############## ENVIRONMENTS START #############################
+###############################################################
+
+def add_env(date,df):
+    month = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec",]
+    begin_year = 1990 
+    end_year = 2024 
+    year = [str(i) for i in range(begin_year,end_year+1)]
+    df[month]=0
+    df[year]=0
+    df.loc[df.index.get_level_values("datetime") == date,month[date.month-1]]=1
+    df.loc[df.index.get_level_values("datetime") == date,year[date.year-begin_year]]=1
+    return df
+
+def multi_add_env(dataset):
+    pool = multiprocessing.Pool()
+    results = pool.starmap(add_env, [*dataset.groupby("datetime")])
+    pool.close()
+    pool.join()
+    results = [i for i in results if i is not None]
+    return pd.concat(results)
+
+###############################################################
+############## ENVIRONMENTS END ###############################
+###############################################################
+
+parser = argparse.ArgumentParser(description='Train a predictor model on stock data')
+parser.add_argument('--num_epochs', type=int, default=3, help='number of epochs to train for') 
+parser.add_argument('--lr', type=float, default=0.0005, help='learning rate') 
+parser.add_argument('--batch_size', type=int, default=300, help='batch size')  
+parser.add_argument('--feat_dim', type=int, default=20, help='features dimension')
+parser.add_argument('--seq_len', type=int, default=20, help='sequence length') 
+parser.add_argument('--factor_dim', type=int, default=10, help='number of factors') 
+parser.add_argument('--hidden_dim', type=int, default=20, help='hidden variables dimension') 
+parser.add_argument('--seed', type=int, default=42, help='random seed') 
+parser.add_argument('--run_name', type=str, default="InvariantStock", help='name of the run') 
+parser.add_argument('--save_dir', type=str, default='./best_models', help='directory to save model') 
+parser.add_argument('--wandb', action='store_true', help='whether to use wandb')
+parser.add_argument('--normalize', action='store_true', help='whether to normalize the data') 
+parser.add_argument('--device', default="cuda:0",type=str, help='devices') 
+args = parser.parse_args()
+
+data_args = DataArgument(use_qlib=False, normalize=True, select_feature=False)
+args.save_dir = args.save_dir+"/"+str(args.factor_dim)
+        
+dataset = pd.read_pickle(f"{data_args.save_dir}/usdataset_norm.pkl")
+better_dataset = pd.read_pickle(f"{data_args.save_dir}/usdataset.pkl")
+better_dataset.set_index(["datetime","instrument"],inplace=True)
+df_all = pd.read_pickle(f"{data_args.save_dir}/usdataset.pkl")
+
+train_index = np.load(f"{data_args.save_dir}/train_index.npy")
+valid_index = np.load(f"{data_args.save_dir}/valid_index.npy")
+test_index = np.load(f"{data_args.save_dir}/test_index.npy")
+
+args.feat_dim = len(dataset.columns)-1
+if args.wandb:
+    wandb.init(project="InvariantStock", config=args, name=f"{args.run_name}")
+    wandb.config.update(args)
+
+dataset = multi_add_env(dataset)
+
+dataset = dataset.astype("float")
+
+args.env_size = len(dataset.columns) - args.feat_dim - 1 
+
+def main(args):
+    iteration = 0
+    neededColumns=["Model", "NewBackTestReturns","NewBackTestReturnsNoFee", "OriginalBackTestReturns","OriginalBackTestReturnsNoFee", "MAE", "MSE"]
+    neededColumns = neededColumns + [
+        "IC",
+        "ICIR",
+        "RankIC",
+        "RankICIR"
+    ]
+
+    hyperParameterResults = pd.DataFrame(index=range(0), columns=neededColumns)
+    hyperParameterResults.loc[iteration, "Model"] = "OldBaseline" # NOTE: CHANGE!!!!!!!!
+
+    set_seed(args.seed)
+    if not os.path.exists(args.save_dir):
+        os.makedirs(args.save_dir)
+
+    # create model
+    #feature selection module
+    feature_reconstructor = FeatureReconstructor(feat_dim=args.feat_dim)
+    feature_mask = FeatureMask(feat_dim=args.feat_dim, hidden_dim=args.feat_dim)
+    
+    #environment-agnostic module
+    feature_extractor = FeatureExtractor(feat_dim=args.feat_dim, hidden_dim=args.hidden_dim)
+    factor_encoder = FactorEncoder(factor_dims=args.factor_dim, num_portfolio=args.feat_dim, hidden_dim=args.hidden_dim)
+    alpha_layer = AlphaLayer(args.hidden_dim)
+    beta_layer = BetaLayer(args.hidden_dim, args.factor_dim)
+    factor_decoder = FactorDecoder(alpha_layer, beta_layer)
+    factor_prior_model = FatorPrior(args.batch_size, args.hidden_dim, args.factor_dim)
+    predictor = Predictor(feature_extractor, factor_encoder, factor_decoder, factor_prior_model,args)
+
+    #environment-awareness module
+    env_feature_extractor = FeatureExtractor(feat_dim=args.feat_dim+args.env_size, hidden_dim=args.hidden_dim)
+    env_factor_encoder = FactorEncoder(factor_dims=args.factor_dim, num_portfolio=args.feat_dim, hidden_dim=args.hidden_dim)
+    env_alpha_layer = AlphaLayer(args.hidden_dim)
+    env_beta_layer = BetaLayer(args.hidden_dim, args.factor_dim)
+    env_factor_decoder = FactorDecoder(env_alpha_layer, env_beta_layer)
+    env_factor_prior_model = FatorPrior(args.batch_size, args.hidden_dim, args.factor_dim)
+    env_predictor = Predictor(env_feature_extractor, env_factor_encoder, env_factor_decoder, env_factor_prior_model,args)
+
+    # create dataloaders
+    # Dynamic batch size 
+    train_ds = StockDataset(dataset,train_index)
+    valid_ds = StockDataset(dataset,valid_index)
+    test_ds = StockDataset(dataset,test_index) # NOTE: TEST! 
+
+    train_batch_sizes = pd.DataFrame([ i[0] for i in dataset.index[train_index[:,0]].values]).value_counts(sort=False).values
+    train_batch_sampler = DynamicBatchSampler(train_ds,train_batch_sizes)
+
+    valid_batch_sizes = pd.DataFrame([ i[0] for i in dataset.index[valid_index[:,0]].values]).value_counts(sort=False).values
+    valid_batch_sampler = DynamicBatchSampler(valid_ds,valid_batch_sizes)
+    
+    test_batch_sizes = pd.DataFrame([ i[0] for i in dataset.index[test_index[:,0]].values]).value_counts(sort=False).values
+    test_batch_sampler = DynamicBatchSampler(test_ds,test_batch_sizes)
+
+    train_dataloader = DataLoader(train_ds, batch_sampler=train_batch_sampler, shuffle=False, num_workers=4)
+    valid_dataloader = DataLoader(valid_ds, batch_sampler=valid_batch_sampler, shuffle=False, num_workers=4)
+    test_dataloader = DataLoader(test_ds, batch_sampler=test_batch_sampler, shuffle=False, num_workers=4)
+    device = args.device
+
+    predictor.to(device)
+    best_rankic = 0
+
+    featrue_optimizer = torch.optim.Adam(list(feature_reconstructor.parameters())+list(feature_mask.parameters()), lr=args.lr)
+    featrue_scheduler = torch.optim.lr_scheduler.OneCycleLR(featrue_optimizer,pct_start=0.1, max_lr=args.lr, steps_per_epoch=len(train_dataloader), epochs=args.num_epochs//3)
+
+    optimizer = torch.optim.Adam(predictor.parameters(), lr=args.lr)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.lr,pct_start=0.1, steps_per_epoch=len(train_dataloader), epochs=args.num_epochs//3)
+
+    env_optimizer = torch.optim.Adam(env_predictor.parameters(), lr=args.lr)
+    env_scheduler = torch.optim.lr_scheduler.OneCycleLR(env_optimizer, max_lr=args.lr,pct_start=0.1, steps_per_epoch=len(train_dataloader), epochs=args.num_epochs//3)
+
+    #loading the best model for the final test set
+    predictor_root = os.path.join(args.save_dir, 'best_predictor_Replication_1.pt') 
+    feat_mask_root = os.path.join(args.save_dir, "best_feat_mask_Replication_1.pt") 
+    predictor.load_state_dict(torch.load(predictor_root))
+    feature_mask.load_state_dict(torch.load(feat_mask_root))
+    
+    # generating prediction scores and backtesting
+    output = generate_prediction_scores(feature_mask,predictor,test_dataloader,args) 
+
+    output.index = dataset.index[test_index[:,-1]] 
+    output["label"] = dataset.loc[output.index,'label'] 
+
+    hyperParameterResults.loc[iteration, "MAE"] = np.mean(abs(output["label"]-output["pred"]))
+    hyperParameterResults.loc[iteration, "MSE"] = np.mean(abs(output["label"]-output["pred"])**2)
+
+    # RankIC - Saving Test Results! 
+    df = output.copy()
+    ic = df.groupby('datetime').apply(lambda df: df["label"].corr(df["pred"]))
+    ric = df.groupby('datetime').apply(lambda df: df["label"].corr(df["pred"], method="spearman"))
+    hyperParameterResults.loc[iteration, "IC"] = round(ic.mean(),4)
+    hyperParameterResults.loc[iteration, "ICIR"] = round(ic.mean()/ic.std(),4)
+    hyperParameterResults.loc[iteration, "RankIC"] = round(ric.mean(),4)
+    hyperParameterResults.loc[iteration, "RankICIR"] = round(ric.mean() / ric.std(),4)
+
+
+    backtest_results_new = back_test_new(output,dataset.index[test_index[:,-1]],better_dataset,number=10, direc = "resultsOldBaseline") 
+    hyperParameterResults.loc[iteration, "NewBackTestReturns"] = backtest_results_new.loc["2024-01-02", "Cumulative_Returns"]
+    hyperParameterResults.loc[iteration, "NewBackTestReturnsNoFee"] = backtest_results_new.loc["2024-01-02", "Cumulative_ReturnsNoFee"]
+
+    backtest_results_original = back_test_original(output,dataset.index[test_index[:,-1]],better_dataset,number=10, direc = "resultsOldBaseline")
+    hyperParameterResults.loc[iteration, "OriginalBackTestReturns"] = backtest_results_original.loc["2024-01-02", "Cumulative_Returns"]
+    hyperParameterResults.loc[iteration, "OriginalBackTestReturnsNoFee"] = backtest_results_original.loc["2024-01-02", "Cumulative_ReturnsNoFee"]
+    
+    if args.wandb:
+        wandb.log({"Best Validation RankIC": best_rankic})
+        wandb.finish()
+    
+    hyperParameterResults.to_csv(f"resultsOldBaseline/hyperParameterResults_{hyperParameterResults.loc[iteration, "Model"]}.csv")
+    
+
+# Running for main
+if __name__ == '__main__':
+    main(args)
